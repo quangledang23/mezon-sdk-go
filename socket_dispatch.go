@@ -75,6 +75,12 @@ func (s *DefaultSocket) dispatch(env *rtapi.Envelope) {
 		s.emit(EventClanDeleted, env.ClanDeletedEvent)
 	case env.FriendStateUpdated != nil:
 		s.emit(EventFriendStateUpdated, env.FriendStateUpdated)
+	case env.VoiceJoinWaitingEvent != nil:
+		s.emit(EventVoiceJoinWaiting, env.VoiceJoinWaitingEvent)
+	case env.VoiceJoinReviewedEvent != nil:
+		s.emit(EventVoiceJoinReviewed, env.VoiceJoinReviewedEvent)
+	case env.UserDecorationUpdatedEvent != nil:
+		s.emit(EventUserDecorationUpdated, env.UserDecorationUpdatedEvent)
 	case env.RefreshSessionEvent != nil:
 		s.emit(EventRefreshSession, env.RefreshSessionEvent)
 	}

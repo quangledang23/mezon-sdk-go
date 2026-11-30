@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/quangledang23/mezon-sdk-go/api"
 	"github.com/quangledang23/mezon-sdk-go/rtapi"
@@ -26,14 +27,19 @@ func TestApiNameIndexes(t *testing.T) {
 		"LinkCDNFile":          214,
 		"SfuBreakoutRoom":      215,
 		"RedeemProPlanCoupon":  222,
+		"ListJoinPending":      223,
+		"ReviewJoinPending":    224,
+		"ReviewVoiceJoin":      225,
+		"ListUserDecorations":  226,
+		"UpdateUserDecoration": 227,
 	}
 	for name, idx := range want {
 		if got, ok := apiIndexFromName(name); !ok || got != idx {
 			t.Errorf("apiIndexFromName(%q) = %d, %v; want %d", name, got, ok, idx)
 		}
 	}
-	if len(apiNames) != 223 {
-		t.Errorf("len(apiNames) = %d, want 223", len(apiNames))
+	if len(apiNames) != 228 {
+		t.Errorf("len(apiNames) = %d, want 228", len(apiNames))
 	}
 }
 
@@ -251,6 +257,82 @@ func TestDispatchFriendStateUpdated(t *testing.T) {
 	s.dispatch(env)
 	if got == nil || !proto.Equal(got, want) {
 		t.Errorf("friend_state_updated dispatched %+v, want %+v", got, want)
+	}
+}
+
+// Envelope fields 108-110 (mezon-js v2.16.35): the voice waiting room and the
+// avatar decoration push are fanned out under their InternalEventsSocket names.
+func TestDispatchVoiceJoinAndDecorationEvents(t *testing.T) {
+	cases := []struct {
+		event string
+		env   *rtapi.Envelope
+		want  proto.Message
+	}{
+		{
+			EventVoiceJoinWaiting,
+			&rtapi.Envelope{VoiceJoinWaitingEvent: &rtapi.VoiceJoinWaitingEvent{ClanId: 1, ChannelId: 2, UserId: 1840651530236071940, Username: "bob", Action: 1}},
+			nil,
+		},
+		{
+			EventVoiceJoinReviewed,
+			&rtapi.Envelope{VoiceJoinReviewedEvent: &rtapi.VoiceJoinReviewedEvent{ClanId: 1, ChannelId: 2, UserId: 3, ReviewerId: 4, Approved: true, Token: "tok", Url: "wss://sfu.test"}},
+			nil,
+		},
+		{
+			EventUserDecorationUpdated,
+			&rtapi.Envelope{UserDecorationUpdatedEvent: &rtapi.UserDecorationUpdatedEvent{UserId: 1840651530236071940, Frame: 3}},
+			nil,
+		},
+	}
+	cases[0].want = cases[0].env.VoiceJoinWaitingEvent
+	cases[1].want = cases[1].env.VoiceJoinReviewedEvent
+	cases[2].want = cases[2].env.UserDecorationUpdatedEvent
+
+	for _, c := range cases {
+		wire, err := proto.Marshal(c.env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env := &rtapi.Envelope{}
+		if err := proto.Unmarshal(wire, env); err != nil {
+			t.Fatal(err)
+		}
+
+		var events []string
+		var got proto.Message
+		s := NewDefaultSocket("", "h", "443", true, func(event string, payload any) {
+			events = append(events, event)
+			got, _ = payload.(proto.Message)
+		})
+		s.dispatch(env)
+		if len(events) != 1 || events[0] != c.event || got == nil || !proto.Equal(got, c.want) {
+			t.Errorf("%s: dispatched %v with %+v, want %+v", c.event, events, got, c.want)
+		}
+	}
+}
+
+// Wire numbers of the join-pending / voice-admission / decoration protocol
+// (mezon-protocol v2.16.6, #87), as encoded by ts-proto.
+func TestJoinPendingAndDecorationWire(t *testing.T) {
+	cases := []struct {
+		name string
+		msg  proto.Message
+		want []byte
+	}{
+		{"ReviewJoinPendingRequest", &api.ReviewJoinPendingRequest{ClanId: 1, UserId: 2, Approve: true}, []byte{0x08, 0x01, 0x10, 0x02, 0x18, 0x01}},
+		{"ReviewVoiceJoinRequest", &api.ReviewVoiceJoinRequest{ChannelId: 1, UserId: 2, Approve: true}, []byte{0x08, 0x01, 0x10, 0x02, 0x18, 0x01}},
+		{"ListUserDecorationsRequest", &api.ListUserDecorationsRequest{UserIds: []int64{1, 2}, ClanId: 3}, []byte{0x0a, 0x02, 0x01, 0x02, 0x10, 0x03}},
+		{"UpdateUserDecorationRequest", &api.UpdateUserDecorationRequest{Frame: 5}, []byte{0x08, 0x05}},
+		{"ClanDesc.direct_voice_access=false", &api.ClanDesc{DirectVoiceAccess: wrapperspb.Bool(false)}, []byte{0xc2, 0x01, 0x00}},
+	}
+	for _, c := range cases {
+		got, err := proto.Marshal(c.msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, c.want) {
+			t.Errorf("%s = %x, want %x", c.name, got, c.want)
+		}
 	}
 }
 

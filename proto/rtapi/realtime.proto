@@ -124,6 +124,9 @@ message Envelope {
   SfuBreakoutRoomEvent sfu_breakout_room_event = 105;
   StreamingViewerCountEvent streaming_viewer_count_event = 106;
   FriendStateUpdated friend_state_updated = 107;
+  VoiceJoinWaitingEvent voice_join_waiting_event = 108;
+  VoiceJoinReviewedEvent voice_join_reviewed_event = 109;
+  UserDecorationUpdatedEvent user_decoration_updated_event = 110;
 }
 
 message SfuBreakoutRoomEvent {
@@ -755,6 +758,9 @@ message ClanUpdatedEvent {
   string hashtags = 14;
   string short_url = 15;
   bool pro_plan = 16;
+  int32 join_mode = 17;
+  int32 frame = 18;
+  google.protobuf.BoolValue direct_voice_access = 19;
 }
 
 message ClanProfileUpdatedEvent {
@@ -774,6 +780,7 @@ message UserProfileUpdatedEvent {
   string encrypt_private_key = 7;
   string banner = 8;
   bool pro_plan = 9;
+  google.protobuf.Int32Value frame = 10;
 }
 
 message ConfirmLinkMezonOTPData {
@@ -1037,4 +1044,30 @@ message FriendStateUpdated {
   string display_name = 3;
   string avatar = 4;
   int32 state = 5;
+}
+
+message VoiceJoinWaitingEvent {
+  int64 clan_id = 1;
+  int64 channel_id = 2;
+  int64 user_id = 3;
+  string username = 4;
+  string display_name = 5;
+  string avatar = 6;
+  int64 create_time_seconds = 7;
+  int32 action = 8;
+}
+
+message VoiceJoinReviewedEvent {
+  int64 clan_id = 1;
+  int64 channel_id = 2;
+  int64 user_id = 3;
+  int64 reviewer_id = 4;
+  bool approved = 5;
+  string token = 6;
+  string url = 7;
+}
+
+message UserDecorationUpdatedEvent {
+  int64 user_id = 1;
+  int32 frame = 2;
 }

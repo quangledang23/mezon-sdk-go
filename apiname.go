@@ -227,6 +227,11 @@ var apiNames = []string{
 	"UpdateDMSetting",
 	"RevokeAllSession",
 	"RedeemProPlanCoupon",
+	"ListJoinPending",
+	"ReviewJoinPending",
+	"ReviewVoiceJoin",
+	"ListUserDecorations",
+	"UpdateUserDecoration",
 }
 
 var apiNameIndex = func() map[string]int32 {
