@@ -2,8 +2,10 @@ package mezon
 
 import (
 	"bytes"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -233,6 +235,107 @@ func TestUpdateEndpoint(t *testing.T) {
 	s.Transport = TransportWebSocket
 	if !s.UpdateEndpoint("ws3.test", "api.test", "443", true, "") {
 		t.Error("ws_url change not reported for the WebSocket transport")
+	}
+}
+
+// GetHealthyEndpoint reports the node that failed as Mezon.NET 2.3.0 does,
+// and sends no query string when it is not given one.
+func TestGetHealthyEndpointQuery(t *testing.T) {
+	var gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.RawQuery
+		_, _ = w.Write([]byte(`{"ws_url":"sock3.mezon.ai"}`))
+	}))
+	defer srv.Close()
+	a := NewMezonApi("key", srv.URL, time.Second)
+
+	if _, _, err := a.GetHealthyEndpoint("sess-1"); err != nil || gotQuery != "" {
+		t.Errorf("no query: sent %q (err %v), want none", gotQuery, err)
+	}
+	if _, _, err := a.GetHealthyEndpoint("sess-1", HealthyEndpointQuery{CurrentEndpointID: 2}); err != nil || gotQuery != "current_endpoint_id=2" {
+		t.Errorf("endpoint id only: sent %q (err %v)", gotQuery, err)
+	}
+	// An unknown node is still reported, as 0.
+	if _, _, err := a.GetHealthyEndpoint("sess-1", HealthyEndpointQuery{}); err != nil || gotQuery != "current_endpoint_id=0" {
+		t.Errorf("unknown node: sent %q (err %v)", gotQuery, err)
+	}
+	reason := 7
+	if _, _, err := a.GetHealthyEndpoint("sess-1", HealthyEndpointQuery{CurrentEndpointID: 1, ReasonCode: &reason, GeoIP: " 10.0.0.1 "}); err != nil ||
+		gotQuery != "current_endpoint_id=1&geo_ip=10.0.0.1&reason_code=7" {
+		t.Errorf("full query: sent %q (err %v)", gotQuery, err)
+	}
+}
+
+func TestHealthyEndpointID(t *testing.T) {
+	for in, want := range map[string]int{
+		"sock.mezon.ai":                      1,
+		"sock2.mezon.ai:443":                 2,
+		"wss://sock3.mezon.ai/ws?token=x":    3,
+		"tcp://SOCK.mezon.ai.:8443":          1,
+		" sock2.mezon.ai ":                   2,
+		"gw.mezon.ai":                        0,
+		"sock4.mezon.ai":                     0,
+		"127.0.0.1:7350":                     0,
+		"":                                   0,
+		"https://dev-sock.mezon.ai/whatever": 0,
+	} {
+		if got := HealthyEndpointID(in); got != want {
+			t.Errorf("HealthyEndpointID(%q) = %d, want %d", in, got, want)
+		}
+	}
+}
+
+// EndpointHost is the host the configured transport actually dials.
+func TestSocketEndpointHost(t *testing.T) {
+	s := NewDefaultSocket("sock2.mezon.ai", "gw.mezon.ai", "443", true, nil)
+	s.TcpURL = "sock3.mezon.ai:8443"
+	if got := s.EndpointHost(); got != "sock3.mezon.ai" {
+		t.Errorf("TCP with tcp_url = %q, want sock3.mezon.ai", got)
+	}
+	s.TcpURL = ""
+	if got := s.EndpointHost(); got != "sock2.mezon.ai" {
+		t.Errorf("TCP without tcp_url = %q, want the ws_url host", got)
+	}
+	s.Transport = TransportWebSocket
+	s.TcpURL = "sock3.mezon.ai:8443"
+	if got := s.EndpointHost(); got != "sock2.mezon.ai" {
+		t.Errorf("WebSocket = %q, want the ws_url host", got)
+	}
+	s = NewDefaultSocket("", "sock.mezon.ai", "7350", true, nil)
+	s.Transport = TransportWebSocket
+	if got := s.EndpointHost(); got != "sock.mezon.ai" {
+		t.Errorf("WebSocket without ws_url = %q, want the client host", got)
+	}
+}
+
+// A node that refuses the socket upgrade with 401/403 rejects the session;
+// any other refusal is a transport failure.
+func TestConnectReportsUnauthorizedHandshake(t *testing.T) {
+	status := http.StatusUnauthorized
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(status)
+	}))
+	defer srv.Close()
+	s := NewDefaultSocket(strings.TrimPrefix(srv.URL, "http://"), "", "", false, nil)
+	s.Transport = TransportWebSocket
+	session := &Session{Token: "jwt"}
+
+	for _, tc := range []struct {
+		status       int
+		unauthorized bool
+	}{
+		{http.StatusUnauthorized, true},
+		{http.StatusForbidden, true},
+		{http.StatusServiceUnavailable, false},
+	} {
+		status = tc.status
+		err := s.Connect(session, true)
+		if err == nil {
+			t.Fatalf("HTTP %d: Connect succeeded", tc.status)
+		}
+		if got := errors.Is(err, ErrSocketUnauthorized); got != tc.unauthorized {
+			t.Errorf("HTTP %d: errors.Is(err, ErrSocketUnauthorized) = %v, want %v (%v)", tc.status, got, tc.unauthorized, err)
+		}
 	}
 }
 

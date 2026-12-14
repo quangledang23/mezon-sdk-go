@@ -51,19 +51,33 @@ share one round trip. For calls you make yourself through `client.Api()`, take
 the token from `client.EnsureValidSession()`; `client.IsSessionExpired(buffer)`
 only reports the state.
 
-After a disconnect the client retries with backoff (5s doubling to 60s). Each
-attempt:
+After a disconnect the client retries with backoff: 5s doubling up to 5
+minutes, each wait spread by ±20% so bots sharing an IP do not retry in
+lockstep. The backoff starts over only after a connection that stayed up for a
+minute; one that drops sooner (a node that accepts the bot and kicks it) keeps
+backing off from where the last cycle ended. Each attempt:
 
-- authenticates the bot again, so an expired or revoked token and endpoints the
-  gateway has since reassigned are replaced before dialing (mezon-sdk only
-  renews a token that has expired by the clock). If the gateway cannot be
-  reached, a session that has not expired is still tried;
+- renews the session when it is expired or about to expire, older than 5
+  minutes, or was turned away by the server on the previous attempt (a 401/403
+  socket handshake, a rejected healthy-node lookup, a failed post-connect
+  init). A dial that fails at the transport level — node down, IP refused —
+  does not renew it again, so a bot being refused does not pile up
+  authenticate requests. If the gateway cannot be reached, a session that has
+  not expired is still tried;
 - when the dial fails, asks the login gateway for a healthy node
-  (`GET /v2/healthy/endpoint`, at most once per 15s) and moves the socket and
-  the REST client there, or renews the session when the gateway answers
-  401/403, a port of `handleReconnectSocket` in mezon-sdk v2.8.67;
+  (`GET /v2/healthy/endpoint?current_endpoint_id=N`, at most once per 15s) and
+  moves the socket and the REST client there, or renews the session when the
+  gateway answers 401/403, a port of `handleReconnectSocket` in mezon-sdk
+  v2.8.67. `current_endpoint_id` names the node that failed (`sock`=1,
+  `sock2`=2, `sock3`=3, any other host 0, see `HealthyEndpointID`) so the
+  gateway does not hand it back, as in Mezon.NET 2.3.0;
 - when the node accepts the connection but the clan/channel init fails, drops
   the connection so the next attempt dials again.
+
+`Login` fails over the same way when its first dial fails. A failed `Login`
+closes its socket and schedules no reconnect, so it can simply be called again;
+retry it with your own backoff rather than restarting the process in a tight
+loop.
 
 The server can also push a renewed session over the socket
 (`EventRefreshSession`, payload `*api.Session`); the client adopts it by itself.

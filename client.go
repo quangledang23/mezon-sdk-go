@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"time"
@@ -29,12 +30,25 @@ const (
 	healthyEndpointMinInterval = 15 * time.Second
 )
 
-// Reconnect backoff bounds: retries start at reconnectInitialDelay and double
-// up to reconnectMaxDelay. Variables so tests can shorten them.
+// Reconnect pacing. Retries start at reconnectInitialDelay and double up to
+// reconnectMaxDelay, each wait spread by +/-reconnectJitter so bots behind one
+// IP do not retry in lockstep. A connection that drops less than
+// reconnectStableAfter after it came up is a flap: the next cycle keeps
+// backing off from where the last one ended instead of starting over. A
+// reconnect re-authenticates when the session is older than
+// reconnectRenewInterval, besides when the server rejected it. Variables so
+// tests can shorten them.
 var (
-	reconnectInitialDelay = 5 * time.Second
-	reconnectMaxDelay     = 60 * time.Second
+	reconnectInitialDelay  = 5 * time.Second
+	reconnectMaxDelay      = 5 * time.Minute
+	reconnectStableAfter   = 60 * time.Second
+	reconnectRenewInterval = 5 * time.Minute
 )
+
+const reconnectJitter = 0.2
+
+// errReauthenticate marks a failed re-authentication.
+var errReauthenticate = errors.New("re-authenticate failed")
 
 // ClientConfig configures a MezonClient. BotID and Token are required.
 type ClientConfig struct {
@@ -101,15 +115,24 @@ type MezonClient struct {
 	messageDB      MessageStore
 	cacheTTL       time.Duration
 
-	// mu guards session, hardDisconnect, reconnecting, reauth and
-	// lastHealthyEndpointAsk. session is replaced, never modified in place, so
-	// a *Session read under mu stays consistent after the lock is released.
+	// mu guards session, renewedAt, hardDisconnect, reconnecting, reauth,
+	// lastHealthyEndpointAsk, connectedAt and reconnectDelay. session is
+	// replaced, never modified in place, so a *Session read under mu stays
+	// consistent after the lock is released.
 	mu                     sync.Mutex
 	internalsBound         bool
 	hardDisconnect         bool
 	reconnecting           bool
 	reauth                 *reauthCall
 	lastHealthyEndpointAsk time.Time
+	// renewedAt is when the session was last issued by the server (login,
+	// re-authentication or RefreshSessionEvent).
+	renewedAt time.Time
+	// connectedAt is when the connection last finished its init (Login or a
+	// reconnect); reconnectDelay is the backoff the last reconnect cycle
+	// reached, carried into the next one when the connection flapped.
+	connectedAt    time.Time
+	reconnectDelay time.Duration
 }
 
 // reauthCall is one in-flight re-authentication shared by every caller that
@@ -286,7 +309,11 @@ func (c *MezonClient) Login() error {
 	if err != nil {
 		return err
 	}
-	c.setSession(session)
+	c.mu.Lock()
+	c.session = session
+	c.renewedAt = time.Now()
+	c.reconnectDelay = 0
+	c.mu.Unlock()
 
 	basePath := c.loginBasePath
 	if next, host, port, useSSL, ok := apiBasePath(session.APIURL); ok {
@@ -295,14 +322,33 @@ func (c *MezonClient) Login() error {
 	}
 	c.initManagers(basePath, session)
 
-	if err := c.socket.Connect(session, true); err != nil {
+	session, err = c.dialWithFailover(session)
+	if err == nil {
+		err = c.postConnectInit(session.Token)
+	}
+	if err != nil {
+		c.abortLogin()
 		return err
 	}
-	if err := c.postConnectInit(session.Token); err != nil {
-		return err
-	}
+	c.markConnected()
 	c.events.emit(EventReady, nil)
 	return nil
+}
+
+// abortLogin tears down what a failed Login left behind: the socket is closed
+// without scheduling a reconnect, so Login can simply be called again.
+func (c *MezonClient) abortLogin() {
+	c.mu.Lock()
+	c.hardDisconnect = true
+	c.mu.Unlock()
+	c.socket.Close()
+}
+
+// markConnected records that the connection finished its init.
+func (c *MezonClient) markConnected() {
+	c.mu.Lock()
+	c.connectedAt = time.Now()
+	c.mu.Unlock()
 }
 
 // IsSessionExpired reports whether the session token is expired or expires
@@ -359,7 +405,7 @@ func (c *MezonClient) ensureValidSession(buffer time.Duration, force bool) (*Ses
 func (c *MezonClient) reAuthenticate() (*Session, error) {
 	fresh, err := c.authenticate()
 	if err != nil {
-		return nil, fmt.Errorf("re-authenticate failed: %w", err)
+		return nil, fmt.Errorf("%w: %w", errReauthenticate, err)
 	}
 	return c.adoptSession(fresh), nil
 }
@@ -390,6 +436,7 @@ func (c *MezonClient) adoptSession(fresh *Session) *Session {
 		}
 	}
 	c.session = fresh
+	c.renewedAt = time.Now()
 	c.mu.Unlock()
 	for _, clan := range c.Clans.Values() {
 		clan.SessionToken = fresh.Token
@@ -425,9 +472,11 @@ func (c *MezonClient) applySessionEndpoints(session *Session) bool {
 
 // resolveHealthyEndpoint asks the login gateway which node the session should
 // use after a failed dial, port of MezonClientCore._resolveHealthyEndpoint.
-// It returns the session to dial with, whether an endpoint moved, and whether
-// the session was renewed because the gateway rejected it (401/403). Lookups
-// are rate-limited; a skipped or fruitless one returns the input unchanged.
+// The lookup reports the node that failed (current_endpoint_id, as Mezon.NET
+// 2.3.0 does) so the gateway does not hand it back. It returns the session to
+// dial with, whether an endpoint moved, and whether the session was renewed
+// because the gateway rejected it (401/403). Lookups are rate-limited; a
+// skipped or fruitless one returns the input unchanged.
 func (c *MezonClient) resolveHealthyEndpoint(session *Session) (next *Session, endpointChanged, renewed bool, err error) {
 	c.mu.Lock()
 	if !c.lastHealthyEndpointAsk.IsZero() && time.Since(c.lastHealthyEndpointAsk) < healthyEndpointMinInterval {
@@ -446,7 +495,9 @@ func (c *MezonClient) resolveHealthyEndpoint(session *Session) (next *Session, e
 	}
 
 	gateway := NewMezonApi(c.Token, c.loginBasePath, c.Timeout)
-	payload, status, _ := gateway.GetHealthyEndpoint(credential)
+	payload, status, _ := gateway.GetHealthyEndpoint(credential, HealthyEndpointQuery{
+		CurrentEndpointID: HealthyEndpointID(c.socket.EndpointHost()),
+	})
 	if payload != nil {
 		c.mu.Lock()
 		if c.session != nil {
@@ -579,9 +630,69 @@ func (c *MezonClient) connectSocket(sessionToken string) error {
 	return nil
 }
 
+// dialWithFailover connects the socket with session and, when the dial fails,
+// asks the gateway for a healthy node (see resolveHealthyEndpoint) and dials
+// once more. It returns the session the socket connected with. Login and every
+// reconnect attempt go through it, so a bot whose node refuses it moves to
+// another one instead of retrying the same node (Mezon.NET 2.3.0 fails over on
+// the initial connect as well).
+func (c *MezonClient) dialWithFailover(session *Session) (*Session, error) {
+	err := c.socket.Connect(session, true)
+	if err == nil {
+		return session, nil
+	}
+	resolved, endpointChanged, renewed, rerr := c.resolveHealthyEndpoint(session)
+	if rerr != nil {
+		return nil, rerr
+	}
+	if !endpointChanged && !renewed {
+		return nil, err
+	}
+	if err := c.socket.Connect(resolved, true); err != nil {
+		return nil, err
+	}
+	return resolved, nil
+}
+
+// reconnectState is carried between the attempts of one reconnect cycle.
+type reconnectState struct {
+	// renew makes the next attempt re-authenticate: this one could not renew
+	// the session, or the server turned the session it dialed with away.
+	renew bool
+}
+
+// startReconnectDelay is the backoff a reconnect cycle starts from. After a
+// flap (the connection came up less than reconnectStableAfter ago) it carries
+// on doubling from where the previous cycle ended, so a node that accepts the
+// bot and drops it right away is not hit every reconnectInitialDelay.
+func (c *MezonClient) startReconnectDelay() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.reconnectDelay > 0 && !c.connectedAt.IsZero() && time.Since(c.connectedAt) < reconnectStableAfter {
+		return nextReconnectDelay(c.reconnectDelay)
+	}
+	return reconnectInitialDelay
+}
+
+func nextReconnectDelay(d time.Duration) time.Duration {
+	if d = d * 2; d > reconnectMaxDelay || d <= 0 {
+		d = reconnectMaxDelay
+	}
+	return d
+}
+
+// withJitter spreads d by +/-reconnectJitter.
+func withJitter(d time.Duration) time.Duration {
+	if d <= 0 {
+		return d
+	}
+	spread := float64(d) * reconnectJitter
+	return d + time.Duration((rand.Float64()*2-1)*spread)
+}
+
 // retryConnect re-establishes the connection after a disconnect, retrying with
-// exponential backoff until it succeeds or the client is closed, port of
-// SocketManager.retriesConnect.
+// jittered exponential backoff until it succeeds or the client is closed, port
+// of SocketManager.retriesConnect.
 func (c *MezonClient) retryConnect() {
 	c.mu.Lock()
 	if c.reconnecting || c.hardDisconnect {
@@ -591,20 +702,25 @@ func (c *MezonClient) retryConnect() {
 	c.reconnecting = true
 	c.mu.Unlock()
 
-	delay := reconnectInitialDelay
+	delay := c.startReconnectDelay()
+	if delay != reconnectInitialDelay {
+		log.Printf("mezon: connection dropped shortly after it came up, backing off from %s", delay)
+	}
+	st := &reconnectState{}
 	for {
-		time.Sleep(delay)
+		c.mu.Lock()
+		c.reconnectDelay = delay
+		c.mu.Unlock()
+		time.Sleep(withJitter(delay))
 		if c.isHardDisconnected() {
 			break
 		}
-		if err := c.handleReconnect(); err != nil {
+		if err := c.handleReconnect(st); err != nil {
 			if c.isHardDisconnected() {
 				break
 			}
-			if delay = delay * 2; delay > reconnectMaxDelay {
-				delay = reconnectMaxDelay
-			}
-			log.Printf("mezon: reconnect failed, retrying in %s: %v", delay, err)
+			delay = nextReconnectDelay(delay)
+			log.Printf("mezon: reconnect failed, retrying in about %s: %v", delay, err)
 			continue
 		}
 		// Leave only when the connection is still up (or the client was
@@ -613,57 +729,67 @@ func (c *MezonClient) retryConnect() {
 		c.mu.Lock()
 		if c.hardDisconnect || c.socket.IsOpen() {
 			c.reconnecting = false
+			c.connectedAt = time.Now()
 			c.mu.Unlock()
 			log.Printf("mezon: reconnected successfully")
 			return
 		}
 		c.mu.Unlock()
+		// It came up and dropped during the init: a flap, keep backing off.
+		delay = nextReconnectDelay(delay)
 	}
 	c.mu.Lock()
 	c.reconnecting = false
 	c.mu.Unlock()
 }
 
-// handleReconnect is one reconnect attempt: authenticate again, dial, and when
-// the dial fails ask the gateway for a healthy node and dial that. The dial and
-// healthy-node steps are a port of MezonClientCore.handleReconnectSocket.
+// handleReconnect is one reconnect attempt: renew the session when needed,
+// dial, and when the dial fails ask the gateway for a healthy node and dial
+// that. The dial and healthy-node steps are a port of
+// MezonClientCore.handleReconnectSocket.
 //
-// Every attempt starts from a fresh session, where the TS only renews one that
-// has expired by the clock: a token the server revoked early is rejected just
-// the same, the healthy-node lookup cannot be relied on to say so, and the new
-// session also carries the endpoints currently assigned to the bot. When the
-// gateway cannot be reached, a session that has not expired is still tried.
+// The session is renewed when it is expired or about to expire (as the TS
+// does), when it is older than reconnectRenewInterval, and when the previous
+// attempt could not renew it or the server turned it away: a node that refused
+// the socket handshake with 401/403 (ErrSocketUnauthorized), a gateway that
+// rejected the healthy-node lookup, or a post-connect init that failed. A dial
+// that fails at the transport level (node down, connection refused or reset)
+// does not renew it again: while the bot's IP is being refused, every renewal
+// is one more authenticate request held against it. If the gateway cannot be
+// reached, a session that has not expired is still tried.
 //
 // Unlike the TS, a failed re-authentication is not followed by a full login():
 // that would authenticate with the same credentials against the same gateway,
 // so the attempt simply fails and the backoff loop retries it.
-func (c *MezonClient) handleReconnect() error {
-	session, err := c.ensureValidSession(sessionExpiryBuffer, true)
+func (c *MezonClient) handleReconnect(st *reconnectState) error {
+	c.mu.Lock()
+	force := st.renew || time.Since(c.renewedAt) >= reconnectRenewInterval
+	c.mu.Unlock()
+
+	session, err := c.ensureValidSession(sessionExpiryBuffer, force)
 	if err != nil {
+		st.renew = true
 		session = c.currentSession()
 		if session == nil || session.IsExpired(time.Now().Add(sessionExpiryBuffer).Unix()) {
 			return err
 		}
 		log.Printf("mezon: reconnect could not renew the session, trying the current one: %v", err)
+	} else if force {
+		st.renew = false
 	}
 	c.applySessionEndpoints(session)
 
-	if err := c.socket.Connect(session, true); err != nil {
-		resolved, endpointChanged, renewed, rerr := c.resolveHealthyEndpoint(session)
-		if rerr != nil {
-			return rerr
+	session, err = c.dialWithFailover(session)
+	if err != nil {
+		if errors.Is(err, ErrSocketUnauthorized) || errors.Is(err, errReauthenticate) {
+			st.renew = true
 		}
-		if !endpointChanged && !renewed {
-			return err
-		}
-		session = resolved
-		if err := c.socket.Connect(session, true); err != nil {
-			return err
-		}
+		return err
 	}
 	if err := c.postConnectInit(session.Token); err != nil {
 		// Drop the connection so the next attempt dials again with a fresh
 		// session instead of reusing this half-initialized one.
+		st.renew = true
 		c.socket.Close()
 		return err
 	}

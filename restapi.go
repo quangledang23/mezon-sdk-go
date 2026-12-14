@@ -8,7 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -97,19 +100,77 @@ func (f *flexString) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// HealthyEndpointQuery tells the gateway why GetHealthyEndpoint is asked, so it
+// can steer the client away from the node that failed it (port of
+// BuildEndpointPath in Mezon.NET 2.3.0).
+type HealthyEndpointQuery struct {
+	// CurrentEndpointID is the node the client failed on, see
+	// HealthyEndpointID. 0 means unknown (any other host, dev gateways).
+	CurrentEndpointID int
+	// ReasonCode, when non-nil, is sent as reason_code.
+	ReasonCode *int
+	// GeoIP, when non-empty, is sent as geo_ip.
+	GeoIP string
+}
+
+// HealthyEndpointID maps the host of a socket endpoint ("sock2.mezon.ai",
+// "sock2.mezon.ai:443", "wss://sock2.mezon.ai/ws?...") to the id the gateway
+// knows it by: sock=1, sock2=2, sock3=3, anything else 0.
+func HealthyEndpointID(hostOrURL string) int {
+	switch endpointHost(hostOrURL) {
+	case "sock.mezon.ai":
+		return 1
+	case "sock2.mezon.ai":
+		return 2
+	case "sock3.mezon.ai":
+		return 3
+	}
+	return 0
+}
+
+// endpointHost extracts the lower-cased host from a host, host:port or URL.
+func endpointHost(hostOrURL string) string {
+	v := strings.TrimSpace(hostOrURL)
+	if i := strings.Index(v, "://"); i >= 0 {
+		v = v[i+3:]
+	}
+	if i := strings.IndexAny(v, "/?#"); i >= 0 {
+		v = v[:i]
+	}
+	if h, _, err := net.SplitHostPort(v); err == nil {
+		v = h
+	}
+	return strings.TrimSuffix(strings.ToLower(v), ".")
+}
+
 // GetHealthyEndpoint asks the gateway for a healthy node for the session,
 // port of getHealthyEndpoint (mezon-sdk v2.8.67). credential is the session id,
 // or the session token on servers that issue no session id. Call it on a
 // client whose BasePath is the login gateway, not a node.
 //
+// An optional query reports the node that failed (current_endpoint_id, plus
+// reason_code/geo_ip when set) so the gateway does not hand the same node
+// back; without one the request carries no query string.
+//
 // status is the HTTP status, 0 with a non-nil error when the gateway could
 // not be reached. The payload is nil unless the gateway answered 2xx with a
 // decodable body; a 401/403 status means the session is no longer accepted.
-func (a *MezonApi) GetHealthyEndpoint(credential string) (payload *HealthyEndpoint, status int, err error) {
+func (a *MezonApi) GetHealthyEndpoint(credential string, query ...HealthyEndpointQuery) (payload *HealthyEndpoint, status int, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), a.Timeout)
 	defer cancel()
-	url := strings.TrimRight(a.basePath(), "/") + "/v2/healthy/endpoint"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	endpoint := strings.TrimRight(a.basePath(), "/") + "/v2/healthy/endpoint"
+	if len(query) > 0 {
+		q := url.Values{}
+		q.Set("current_endpoint_id", strconv.Itoa(query[0].CurrentEndpointID))
+		if query[0].ReasonCode != nil {
+			q.Set("reason_code", strconv.Itoa(*query[0].ReasonCode))
+		}
+		if v := strings.TrimSpace(query[0].GeoIP); v != "" {
+			q.Set("geo_ip", v)
+		}
+		endpoint += "?" + q.Encode()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, 0, err
 	}

@@ -43,16 +43,20 @@ type fakeNode struct {
 	session func(n int32) *api.Session
 	// authDown makes the n-th authenticate call fail with a 503.
 	authDown func(n int32) bool
-	// rejectWS refuses the socket upgrade for a token.
-	rejectWS func(token string) bool
+	// rejectWS refuses the socket upgrade for a token, with rejectStatus
+	// (default 403: the node no longer accepts the token).
+	rejectWS     func(token string) bool
+	rejectStatus int
 	// apiCode is the response code for an API request over the socket.
 	apiCode func(token, apiName string) uint16
 	// healthy answers GET /v2/healthy/endpoint; nil => 404.
 	healthy func(w http.ResponseWriter, r *http.Request)
 
-	authCount   atomic.Int32
-	healthyAuth atomic.Value // Authorization header of the last healthy lookup
-	joined      chan string  // token of each connection that joined clan "0"
+	authCount    atomic.Int32
+	wsDials      atomic.Int32 // socket upgrade requests, accepted or not
+	healthyAuth  atomic.Value // Authorization header of the last healthy lookup
+	healthyQuery atomic.Value // query string of the last healthy lookup
+	joined       chan string  // token of each connection that joined clan "0"
 
 	mu    sync.Mutex
 	conns []*websocket.Conn
@@ -94,6 +98,7 @@ func (n *fakeNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(out)
 	case r.URL.Path == "/v2/healthy/endpoint":
 		n.healthyAuth.Store(r.Header.Get("Authorization"))
+		n.healthyQuery.Store(r.URL.RawQuery)
 		if n.healthy == nil {
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -109,9 +114,14 @@ func (n *fakeNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (n *fakeNode) serveSocket(w http.ResponseWriter, r *http.Request) {
+	n.wsDials.Add(1)
 	token := r.URL.Query().Get("token")
 	if n.rejectWS != nil && n.rejectWS(token) {
-		w.WriteHeader(http.StatusForbidden)
+		status := n.rejectStatus
+		if status == 0 {
+			status = http.StatusForbidden
+		}
+		w.WriteHeader(status)
 		return
 	}
 	upgrader := websocket.Upgrader{}
@@ -185,9 +195,9 @@ func waitReconnected(t *testing.T, client *MezonClient) {
 	t.Fatal("reconnect loop did not settle with an open socket")
 }
 
-// loginTestClient logs a WebSocket-transport client in against gateway with
-// short reconnect delays.
-func loginTestClient(t *testing.T, gateway *fakeNode) *MezonClient {
+// newTestClient builds a WebSocket-transport client for gateway with short
+// reconnect delays; it is not logged in.
+func newTestClient(t *testing.T, gateway *fakeNode) *MezonClient {
 	t.Helper()
 	origInit, origMax := reconnectInitialDelay, reconnectMaxDelay
 	reconnectInitialDelay, reconnectMaxDelay = 10*time.Millisecond, 40*time.Millisecond
@@ -209,10 +219,17 @@ func loginTestClient(t *testing.T, gateway *fakeNode) *MezonClient {
 	if err != nil {
 		t.Fatalf("NewMezonClient: %v", err)
 	}
+	t.Cleanup(client.Close)
+	return client
+}
+
+// loginTestClient logs a newTestClient in against gateway.
+func loginTestClient(t *testing.T, gateway *fakeNode) *MezonClient {
+	t.Helper()
+	client := newTestClient(t, gateway)
 	if err := client.Login(); err != nil {
 		t.Fatalf("Login: %v", err)
 	}
-	t.Cleanup(client.Close)
 	gateway.waitJoined(t)
 	return client
 }
@@ -261,8 +278,9 @@ func TestReconnectReauthenticatesExpiredSession(t *testing.T) {
 }
 
 // When the node the session points at stops accepting connections, the client
-// asks the gateway for a healthy node and moves both the socket and the REST
-// client there.
+// asks the gateway for a healthy node, reporting the node that failed, and
+// moves both the socket and the REST client there. The session is fresh and
+// the node failed at the transport level, so it is not renewed.
 func TestReconnectMovesToHealthyEndpoint(t *testing.T) {
 	token := testJWT(t, time.Now().Add(time.Hour), "v1")
 	var nodeADown atomic.Bool
@@ -273,6 +291,7 @@ func TestReconnectMovesToHealthyEndpoint(t *testing.T) {
 		return &api.Session{Token: token, UserId: 12345, ApiUrl: gateway.srv.URL, WsUrl: gateway.host(), SessionId: "sess-1"}
 	}
 	gateway.rejectWS = func(string) bool { return nodeADown.Load() }
+	gateway.rejectStatus = http.StatusServiceUnavailable
 	gateway.healthy = func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"api_url":    nodeB.srv.URL,
@@ -291,8 +310,12 @@ func TestReconnectMovesToHealthyEndpoint(t *testing.T) {
 		t.Fatalf("healthy node saw another token")
 	}
 	waitReconnected(t, client)
-	if got := gateway.authCount.Load(); got != 2 {
-		t.Errorf("authenticate calls = %d, want 2 (login, then the reconnect)", got)
+	if got := gateway.authCount.Load(); got != 1 {
+		t.Errorf("authenticate calls = %d, want 1 (login only)", got)
+	}
+	// An httptest host is no known node: id 0.
+	if got, _ := gateway.healthyQuery.Load().(string); got != "current_endpoint_id=0" {
+		t.Errorf("healthy lookup query = %q, want current_endpoint_id=0", got)
 	}
 	if got, _ := gateway.healthyAuth.Load().(string); got != "Bearer sess-1" {
 		t.Errorf("healthy lookup Authorization = %q, want the session id", got)
@@ -517,5 +540,192 @@ func TestEnsureValidSessionSingleFlight(t *testing.T) {
 	}
 	if _, err := client.EnsureValidSession(); err != nil || node.authCount.Load() != 1 {
 		t.Errorf("valid session must not re-authenticate (err=%v, calls=%d)", err, node.authCount.Load())
+	}
+}
+
+// While the node refuses connections at the transport level (the bot's IP is
+// being turned away), the reconnect keeps its fresh session: every renewal
+// would be one more authenticate request held against the bot.
+func TestReconnectKeepsSessionWhileNodeRefusesConnections(t *testing.T) {
+	token := testJWT(t, time.Now().Add(time.Hour), "v1")
+	var down atomic.Bool
+
+	node := newFakeNode(t)
+	node.session = func(int32) *api.Session {
+		return &api.Session{Token: token, UserId: 12345, ApiUrl: node.srv.URL, WsUrl: node.host()}
+	}
+	node.rejectWS = func(string) bool { return down.Load() }
+	node.rejectStatus = http.StatusServiceUnavailable
+
+	client := loginTestClient(t, node)
+	dials := node.wsDials.Load()
+
+	down.Store(true)
+	node.dropConns()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for node.wsDials.Load() < dials+4 {
+		if time.Now().After(deadline) {
+			t.Fatalf("reconnect stopped dialing (dials=%d)", node.wsDials.Load()-dials)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	down.Store(false)
+
+	if got := node.waitJoined(t); got != token {
+		t.Fatalf("reconnected with another token")
+	}
+	waitReconnected(t, client)
+	if got := node.authCount.Load(); got != 1 {
+		t.Errorf("authenticate calls = %d, want 1 (login only)", got)
+	}
+}
+
+// A session older than reconnectRenewInterval is renewed by the reconnect even
+// though its JWT has not expired.
+func TestReconnectRenewsAgedSession(t *testing.T) {
+	tokenV1 := testJWT(t, time.Now().Add(time.Hour), "v1")
+	tokenV2 := testJWT(t, time.Now().Add(time.Hour), "v2")
+
+	node := newFakeNode(t)
+	node.session = func(n int32) *api.Session {
+		token := tokenV1
+		if n >= 2 {
+			token = tokenV2
+		}
+		return &api.Session{Token: token, UserId: 12345, ApiUrl: node.srv.URL, WsUrl: node.host()}
+	}
+
+	client := loginTestClient(t, node)
+	client.mu.Lock()
+	client.renewedAt = time.Now().Add(-reconnectRenewInterval)
+	client.mu.Unlock()
+
+	node.dropConns()
+
+	if got := node.waitJoined(t); got != tokenV2 {
+		t.Fatalf("reconnected without renewing the aged session")
+	}
+	waitReconnected(t, client)
+	if got := node.authCount.Load(); got != 2 {
+		t.Errorf("authenticate calls = %d, want 2", got)
+	}
+}
+
+// Login fails over as well: when the node the session points at refuses the
+// first dial, the client moves to the node the gateway names.
+func TestLoginMovesToHealthyEndpoint(t *testing.T) {
+	token := testJWT(t, time.Now().Add(time.Hour), "v1")
+
+	nodeB := newFakeNode(t)
+	gateway := newFakeNode(t)
+	gateway.session = func(int32) *api.Session {
+		return &api.Session{Token: token, UserId: 12345, ApiUrl: gateway.srv.URL, WsUrl: gateway.host()}
+	}
+	gateway.rejectWS = func(string) bool { return true }
+	gateway.rejectStatus = http.StatusServiceUnavailable
+	gateway.healthy = func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"api_url": nodeB.srv.URL, "ws_url": nodeB.host()})
+	}
+
+	client := newTestClient(t, gateway)
+	if err := client.Login(); err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	if got := nodeB.waitJoined(t); got != token {
+		t.Fatalf("healthy node saw another token")
+	}
+	if got, _ := gateway.healthyQuery.Load().(string); got != "current_endpoint_id=0" {
+		t.Errorf("healthy lookup query = %q, want current_endpoint_id=0", got)
+	}
+	if got := client.Api().basePath(); got != nodeB.srv.URL {
+		t.Errorf("REST base path = %q, want %q", got, nodeB.srv.URL)
+	}
+	if got := gateway.authCount.Load(); got != 1 {
+		t.Errorf("authenticate calls = %d, want 1", got)
+	}
+}
+
+// A failed Login leaves no connection and no reconnect loop behind, so the
+// caller can retry Login without ending up with two sockets.
+func TestLoginFailureLeavesNoConnection(t *testing.T) {
+	token := testJWT(t, time.Now().Add(time.Hour), "v1")
+	var initFails atomic.Bool
+	initFails.Store(true)
+
+	node := newFakeNode(t)
+	node.session = func(int32) *api.Session {
+		return &api.Session{Token: token, UserId: 12345, ApiUrl: node.srv.URL, WsUrl: node.host()}
+	}
+	node.apiCode = func(_, apiName string) uint16 {
+		if initFails.Load() && apiName == "ListClanDescs" {
+			return 13 // internal
+		}
+		return 0
+	}
+
+	client := newTestClient(t, node)
+	if err := client.Login(); err == nil {
+		t.Fatal("Login succeeded with a failing init")
+	}
+	if client.socket.IsOpen() {
+		t.Error("failed Login left the socket open")
+	}
+	dials := node.wsDials.Load()
+	time.Sleep(200 * time.Millisecond) // several reconnect delays
+	if got := node.wsDials.Load(); got != dials {
+		t.Errorf("failed Login kept reconnecting (%d more dials)", got-dials)
+	}
+
+	initFails.Store(false)
+	if err := client.Login(); err != nil {
+		t.Fatalf("Login retry: %v", err)
+	}
+	node.waitJoined(t)
+	if got := node.authCount.Load(); got != 2 {
+		t.Errorf("authenticate calls = %d, want 2 (one per Login)", got)
+	}
+}
+
+// A reconnect cycle starts over from reconnectInitialDelay after a stable
+// connection, but keeps backing off after a flap.
+func TestStartReconnectDelay(t *testing.T) {
+	c := &MezonClient{}
+	if got := c.startReconnectDelay(); got != reconnectInitialDelay {
+		t.Errorf("first cycle = %s, want %s", got, reconnectInitialDelay)
+	}
+
+	c.connectedAt = time.Now()
+	c.reconnectDelay = 20 * time.Second
+	if got := c.startReconnectDelay(); got != 40*time.Second {
+		t.Errorf("after a flap = %s, want 40s", got)
+	}
+	c.reconnectDelay = reconnectMaxDelay
+	if got := c.startReconnectDelay(); got != reconnectMaxDelay {
+		t.Errorf("after a flap at the cap = %s, want %s", got, reconnectMaxDelay)
+	}
+
+	c.connectedAt = time.Now().Add(-reconnectStableAfter)
+	if got := c.startReconnectDelay(); got != reconnectInitialDelay {
+		t.Errorf("after a stable connection = %s, want %s", got, reconnectInitialDelay)
+	}
+}
+
+func TestWithJitter(t *testing.T) {
+	const d = time.Second
+	lo, hi := time.Duration(float64(d)*(1-reconnectJitter)), time.Duration(float64(d)*(1+reconnectJitter))
+	seen := map[time.Duration]bool{}
+	for range 1000 {
+		got := withJitter(d)
+		if got < lo || got > hi {
+			t.Fatalf("withJitter(%s) = %s, want within [%s, %s]", d, got, lo, hi)
+		}
+		seen[got] = true
+	}
+	if len(seen) < 10 {
+		t.Errorf("withJitter barely varies: %d distinct values", len(seen))
+	}
+	if got := withJitter(0); got != 0 {
+		t.Errorf("withJitter(0) = %s", got)
 	}
 }
