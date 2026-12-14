@@ -320,7 +320,7 @@ func TestReconnectMovesToHealthyEndpoint(t *testing.T) {
 	if got, _ := gateway.healthyAuth.Load().(string); got != "Bearer sess-1" {
 		t.Errorf("healthy lookup Authorization = %q, want the session id", got)
 	}
-	if got := client.Api().basePath(); got != nodeB.srv.URL {
+	if got := client.Api().CurrentBasePath(); got != nodeB.srv.URL {
 		t.Errorf("REST base path = %q, want %q", got, nodeB.srv.URL)
 	}
 	if got := client.currentSession().SessionID; got != "sess-2" {
@@ -638,7 +638,7 @@ func TestLoginMovesToHealthyEndpoint(t *testing.T) {
 	if got, _ := gateway.healthyQuery.Load().(string); got != "current_endpoint_id=0" {
 		t.Errorf("healthy lookup query = %q, want current_endpoint_id=0", got)
 	}
-	if got := client.Api().basePath(); got != nodeB.srv.URL {
+	if got := client.Api().CurrentBasePath(); got != nodeB.srv.URL {
 		t.Errorf("REST base path = %q, want %q", got, nodeB.srv.URL)
 	}
 	if got := gateway.authCount.Load(); got != 1 {

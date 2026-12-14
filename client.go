@@ -459,7 +459,7 @@ func (c *MezonClient) validSession() (*Session, error) {
 // whether either moved.
 func (c *MezonClient) applySessionEndpoints(session *Session) bool {
 	changed := false
-	if next, host, port, useSSL, ok := apiBasePath(session.APIURL); ok && c.apiClient != nil && c.apiClient.basePath() != next {
+	if next, host, port, useSSL, ok := apiBasePath(session.APIURL); ok && c.apiClient != nil && c.apiClient.CurrentBasePath() != next {
 		c.Host, c.Port, c.UseSSL = host, port, useSSL
 		c.apiClient.SetBasePath(next)
 		changed = true

@@ -49,7 +49,9 @@ REST call (its own, a `Clan`'s, a cache miss) it re-authenticates the bot when
 the token is expired or within 30 seconds of expiring, and concurrent callers
 share one round trip. For calls you make yourself through `client.Api()`, take
 the token from `client.EnsureValidSession()`; `client.IsSessionExpired(buffer)`
-only reports the state.
+only reports the state. For raw HTTP requests the SDK does not wrap, take the
+base URL from `client.Api().CurrentBasePath()` right before sending, so they
+follow the client when a reconnect moves it to another node.
 
 After a disconnect the client retries with backoff: 5s doubling up to 5
 minutes, each wait spread by ±20% so bots sharing an IP do not retry in

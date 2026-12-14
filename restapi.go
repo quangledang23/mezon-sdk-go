@@ -29,9 +29,10 @@ func protoUnmarshal(b []byte, m proto.Message) error { return proto.Unmarshal(b,
 // which posts JSON.
 type MezonApi struct {
 	APIKey string
-	// BasePath is the scheme://host:port the HTTP requests go to. Change it
-	// with SetBasePath once the client is in use: a reconnect may move the
-	// client to another gateway node while requests are in flight.
+	// BasePath is the scheme://host:port the HTTP requests go to. Once the
+	// client is in use, change it with SetBasePath and read it with
+	// CurrentBasePath: a reconnect may move the client to another gateway node
+	// while requests are in flight.
 	BasePath string
 	Timeout  time.Duration
 	client   *http.Client
@@ -65,7 +66,11 @@ func (a *MezonApi) SetBasePath(basePath string) {
 	a.baseMu.Unlock()
 }
 
-func (a *MezonApi) basePath() string {
+// CurrentBasePath returns the scheme://host:port requests currently go to. It
+// follows SetBasePath, so after a reconnect moves the client to another node it
+// returns that node. Use it instead of reading BasePath while the client is in
+// use, for example to send raw HTTP requests to the same node as the SDK.
+func (a *MezonApi) CurrentBasePath() string {
 	a.baseMu.RLock()
 	defer a.baseMu.RUnlock()
 	return a.BasePath
@@ -158,7 +163,7 @@ func endpointHost(hostOrURL string) string {
 func (a *MezonApi) GetHealthyEndpoint(credential string, query ...HealthyEndpointQuery) (payload *HealthyEndpoint, status int, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), a.Timeout)
 	defer cancel()
-	endpoint := strings.TrimRight(a.basePath(), "/") + "/v2/healthy/endpoint"
+	endpoint := strings.TrimRight(a.CurrentBasePath(), "/") + "/v2/healthy/endpoint"
 	if len(query) > 0 {
 		q := url.Values{}
 		q.Set("current_endpoint_id", strconv.Itoa(query[0].CurrentEndpointID))
@@ -227,7 +232,7 @@ func (a *MezonApi) doRaw(bearer, path string, req proto.Message) ([]byte, error)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), a.Timeout)
 	defer cancel()
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, a.basePath()+path, bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, a.CurrentBasePath()+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -298,7 +303,7 @@ func (a *MezonApi) MezonAuthenticate(botID, apiKey string) (*api.Session, error)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), a.Timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.basePath()+"/v2/apps/authenticate/token", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.CurrentBasePath()+"/v2/apps/authenticate/token", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}

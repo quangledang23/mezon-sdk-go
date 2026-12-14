@@ -459,3 +459,28 @@ func TestContentFromWire(t *testing.T) {
 		t.Errorf("ContentText of plain-text content = %q", msg.ContentText())
 	}
 }
+
+// CurrentBasePath is the race-free way to read the node a client talks to
+// while a reconnect may be moving it with SetBasePath.
+func TestCurrentBasePathFollowsSetBasePath(t *testing.T) {
+	a := NewMezonApi("key", "https://node-a:7350", 0)
+	if got := a.CurrentBasePath(); got != "https://node-a:7350" {
+		t.Fatalf("CurrentBasePath() = %q, want the constructor value", got)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 100; i++ {
+			a.SetBasePath("https://node-b:7350")
+		}
+	}()
+	for i := 0; i < 100; i++ {
+		_ = a.CurrentBasePath()
+	}
+	<-done
+
+	if got := a.CurrentBasePath(); got != "https://node-b:7350" {
+		t.Fatalf("CurrentBasePath() = %q after SetBasePath, want https://node-b:7350", got)
+	}
+}
