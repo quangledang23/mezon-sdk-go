@@ -3,6 +3,7 @@ package mezon
 import (
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -290,6 +291,21 @@ func (s *DefaultSocket) tcpAddr() (host, port string) {
 	return s.host, "443"
 }
 
+// EndpointHost returns the host the configured transport dials: the node a
+// failed dial should be reported against (see HealthyEndpointID).
+func (s *DefaultSocket) EndpointHost() string {
+	s.epMu.RLock()
+	defer s.epMu.RUnlock()
+	if s.Transport == TransportWebSocket {
+		if s.wsURL != "" {
+			return endpointHost(s.wsURL)
+		}
+		return endpointHost(s.host)
+	}
+	host, _ := s.tcpAddr()
+	return endpointHost(host)
+}
+
 func (s *DefaultSocket) logf(format string, args ...any) {
 	if s.Verbose {
 		fmt.Printf(format+"\n", args...)
@@ -305,8 +321,11 @@ func (s *DefaultSocket) dial(token string, createStatus bool) (transportConn, er
 	s.epMu.RUnlock()
 	if s.Transport == TransportWebSocket {
 		dialer := websocket.Dialer{HandshakeTimeout: defaultConnectTimeout}
-		conn, _, err := dialer.Dial(wsURL, nil)
+		conn, resp, err := dialer.Dial(wsURL, nil)
 		if err != nil {
+			if resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+				return nil, fmt.Errorf("%w (HTTP %d): %w", ErrSocketUnauthorized, resp.StatusCode, err)
+			}
 			return nil, err
 		}
 		return &wsConn{conn: conn, logf: s.logf}, nil
